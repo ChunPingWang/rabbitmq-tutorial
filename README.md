@@ -46,16 +46,17 @@
 13. [部署拓撲模式：單機、叢集、Federation、Shovel、多協定](#13-部署拓撲模式單機叢集federationshovel多協定)
 
 **Part III：設計、效能與維運**
-14. [設計方法：從需求到拓撲](#14-設計方法從需求到拓撲)
-15. [效能優化（含 PerfTest 實測基準）](#15-效能優化含-perftest-實測基準)
-16. [故障排除手冊](#16-故障排除手冊)
-17. [監控與維運](#17-監控與維運)
-18. [常見陷阱總整理](#18-常見陷阱總整理)
-19. [完整驗證紀錄](#19-完整驗證紀錄)
+14. [需求、設計決策與原則](#14-需求設計決策與原則)
+15. [設計方法：從需求到拓撲](#15-設計方法從需求到拓撲)
+16. [效能優化（含 PerfTest 實測基準）](#16-效能優化含-perftest-實測基準)
+17. [故障排除手冊](#17-故障排除手冊)
+18. [監控與維運](#18-監控與維運)
+19. [常見陷阱總整理](#19-常見陷阱總整理)
+20. [完整驗證紀錄](#20-完整驗證紀錄)
 
 **Part IV：選型**
-20. [RabbitMQ 與 Kafka 的差異](#20-rabbitmq-與-kafka-的差異)
-21. [下一步學習](#21-下一步學習)
+21. [RabbitMQ 與 Kafka 的差異](#21-rabbitmq-與-kafka-的差異)
+22. [下一步學習](#22-下一步學習)
 
 ---
 
@@ -227,7 +228,7 @@ RabbitMQ 是一個 Erlang VM process：**每條 TCP 連線是一個 fd、每個�
 | `net.ipv4.ip_local_port_range` | 本機主動連出時可用的 ephemeral port 範圍 | 影響的是 **broker 主動連出**的場景：Shovel/Federation 連上游、叢集節點互連；一般 broker 只 accept，需求不高 | 容器 = 32768–60999（約 28k 個） |
 | `net.ipv4.tcp_fin_timeout` | FIN_WAIT_2 狀態保留秒數 | 客戶端連線 churn 很高時，大量 TIME_WAIT/FIN_WAIT 佔住 port；治本是修客戶端別狂開連線 | 60 |
 | 記憶體上限（cgroup `memory.max`） | 容器可用的記憶體天花板 | RabbitMQ 4.x **會讀 cgroup 限制**來算 60% 水位；不設限就用主機總量，多個容器共存時會互相擠壓 | 目前容器 = `max`（無限制）→ 水位以主機記憶體計算，實測 9.22 GB |
-| 磁碟 | 資料目錄所在的儲存裝置 | quorum/stream 是順序寫但每批 confirm 都要 fsync，**fsync 延遲 = confirm 延遲**；classic 隨機讀多 | WSL2 虛擬磁碟（第 15 節數字偏低的原因之一） |
+| 磁碟 | 資料目錄所在的儲存裝置 | quorum/stream 是順序寫但每批 confirm 都要 fsync，**fsync 延遲 = confirm 延遲**；classic 隨機讀多 | WSL2 虛擬磁碟（第 16 節數字偏低的原因之一） |
 
 **哪些能在容器層調、哪些只能在主機調？** 這是容器版最常被搞錯的地方——Linux namespace 決定了答案：
 
@@ -302,7 +303,7 @@ services:
 
 Kubernetes（Cluster Operator）：`nofile` 由容器 runtime 預設（containerd 通常已是 1048576）；`net.*` sysctl 用 Pod `securityContext.sysctls`（somaxconn 需叢集允許 unsafe sysctl）；swap/THP 在節點層用 DaemonSet 或節點映像處理；記憶體用 `resources.limits.memory`，Operator 會據此設定 RabbitMQ 水位。
 
-> **調完之後看什麼**：`fd_used / fd_total` > 80% 告警（第 17 節）；`memory_breakdown` 看 `allocated_unused`、`binary` 是否異常膨脹；Grafana 的 Erlang-Distribution dashboard 看 GC 停頓。
+> **調完之後看什麼**：`fd_used / fd_total` > 80% 告警（第 18 節）；`memory_breakdown` 看 `allocated_unused`、`binary` 是否異常膨脹；Grafana 的 Erlang-Distribution dashboard 看 GC 停頓。
 
 ### 3.4 Python 客戶端安裝
 
@@ -439,7 +440,7 @@ ch.queue_bind("q", "hdr.ex", arguments={"x-match": "all",  # all=全部符合 / 
 
 ### 6.5 Consistent-Hash：按業務鍵分片（實測）
 
-單一佇列有吞吐上限（第 15 節），但把訊息隨機分到多個佇列又會打亂「同一訂單的事件順序」。Consistent-hash exchange 解決這個矛盾：**同一 routing key 永遠落到同一佇列**。
+單一佇列有吞吐上限（第 16 節），但把訊息隨機分到多個佇列又會打亂「同一訂單的事件順序」。Consistent-hash exchange 解決這個矛盾：**同一 routing key 永遠落到同一佇列**。
 
 ```python
 ch.exchange_declare("orders.sharded", "x-consistent-hash")
@@ -747,7 +748,7 @@ RabbitMQ 有三層背壓，由細到粗：**Credit Flow（process 間）→ 資�
 
 Broker 內部訊息沿 `reader → channel → queue process` 流動，每段下游給上游「credit」；下游（通常是寫磁碟的 queue process）消化不及時 credit 耗盡、上游被暫停，壓力逐級傳回 TCP socket。Management UI 中連線顯示 **`flow`** 即是這個狀態。**間歇性 flow 正常；持續 flow 代表磁碟 IO 是瓶頸。**
 
-實測（第 15 節 PerfTest）：2 個生產者**不開 confirm 無限制狂發**，吞吐反而只有 9.9k msg/s、消費延遲 p95 飆到 11.6 秒——credit flow 在保護 broker，代價由延遲承擔。
+實測（第 16 節 PerfTest）：2 個生產者**不開 confirm 無限制狂發**，吞吐反而只有 9.9k msg/s、消費延遲 p95 飆到 11.6 秒——credit flow 在保護 broker，代價由延遲承擔。
 
 ### 11.2 Memory Alarm（實測）
 
@@ -826,7 +827,7 @@ set_disk_free_limit 50MB → 'UNBLOCKED'               ← 解除後收到 conne
 | 19 | **多協定接入** | MQTT / AMQP 1.0 / STOMP / Stream | IoT 裝置、與 Azure Service Bus 等 1.0 生態互通 | ✅ MQTT↔AMQP |
 | 20 | **叢集高可用** | 3 節點 + quorum | 節點故障訊息零遺失 | ✅（第 13 節） |
 | — | Claim Check | 大 payload 放物件儲存，訊息傳引用 | 檔案、影像 | 設計模式 |
-| — | Saga / Outbox | 每步驟事件 + 補償；DB 與訊息原子性 | 跨服務交易 | 設計模式（第 14 節） |
+| — | Saga / Outbox | 每步驟事件 + 補償；DB 與訊息原子性 | 跨服務交易 | 設計模式（第 15 節） |
 
 ### 12.1 Work Queue：競爭消費者
 
@@ -984,9 +985,165 @@ docker exec rmq1 rabbitmqctl cluster_status
 
 # Part III：設計、效能與維運
 
-## 14. 設計方法：從需求到拓撲
+## 14. 需求、設計決策與原則
 
-### 14.1 六步設計流程
+設計訊息系統最常見的失敗不是技術選錯，而是**沒問清楚需求就開始畫拓撲**。本章給三樣東西：設計前要問的問題、每個關鍵決策的取捨紀錄（ADR）、以及架構評審時用來對照的原則總表。所有取捨依據都引用本 repo 的實測結果。
+
+### 14.1 需求釐清清單（設計前先問）
+
+每一題的答案都會直接決定一個設計選擇；問不出答案的題目，就是風險所在。
+
+**功能需求**
+
+| # | 要問的問題 | 為什麼要問 | 答案影響的設計 |
+|---|-----------|-----------|--------------|
+| F1 | 這是「發生了什麼」（事件）還是「請你做什麼」（命令）？ | 兩者的 exchange 類型、拓撲擁有者、耦合方向完全不同 | topic + 訂閱者自有 queue／direct + 處理者 queue（15.2） |
+| F2 | 訊息丟了會怎樣？誰負責補？ | 決定要不要付出 quorum 與 confirm 的代價（實測吞吐差 35%） | classic vs quorum、confirm、ack 模式（15.3） |
+| F3 | 需要順序嗎？範圍是全域、還是同一業務鍵內？ | 「全域有序」與「平行」不可兼得 | SAC／consistent-hash 分片／單消費者 prefetch=1（12.3、6.5） |
+| F4 | 同一則訊息要給幾個獨立的消費群？之後要回放嗎？ | 佇列 ack 後即刪，只有 stream 能回放 | queue vs stream（10.3） |
+| F5 | 需要延遲、優先級、過期嗎？ | 這些是逐筆語意，各有限制（優先級只有 classic；TTL 有頭部阻塞） | TTL+DLX 分層、`x-max-priority`、`expiration`（9、7.4） |
+| F6 | 訊息多大？最大多大？ | 實測 100 KB 訊息只剩 191 msg/s | Claim Check；`max_message_size`（16.2） |
+| F7 | 生產者需要等回覆嗎？ | 同步語意會把上游的可用性綁在下游身上 | RPC（Direct Reply-To）或改為回覆事件（12.2） |
+| F8 | 誰會發、誰會收？跨團隊嗎？ | 跨團隊的訊息是契約，要版本治理 | routing key 規約、`schema_version`、vhost（15.4、15.8） |
+
+**非功能需求**
+
+| # | 要問的問題 | 為什麼要問 | 答案影響的設計 |
+|---|-----------|-----------|--------------|
+| N1 | 峰值多少 msg/s？平均多少？突發持續多久？ | 單佇列有上限（實測 quorum 13.7k、classic 21.5k @1KB 單機） | 分片數、跨節點 leader 分布（16.2） |
+| N2 | 端到端延遲 SLA？ | classic 與 quorum 的消費延遲實測 2.3 ms vs 7.6 ms（median） | 佇列型別、confirm 批次、prefetch |
+| N3 | RPO / RTO：一台節點掛掉可以丟多少？多久內恢復？ | 單節點的持久化擋不住磁碟壞掉 | 3 或 5 節點叢集 + quorum（13.2 實測零遺失） |
+| N4 | 消費者最長可能停機多久？期間的訊息要保留嗎？ | 決定磁碟容量與佇列上限 | `x-max-length`／stream retention／`disk_free_limit`（15.6） |
+| N5 | 處理一則訊息最長要多久？ | 超過 `consumer_timeout`（實測預設 30 分鐘）channel 會被關 | 分段 ack、調整 timeout、prefetch 縮小 |
+| N6 | 同一訊息重複處理會怎樣？ | at-least-once 是本質，不是例外 | 消費端冪等（`message_id` 去重） |
+
+**維運需求**
+
+| # | 要問的問題 | 為什麼要問 | 答案影響的設計 |
+|---|-----------|-----------|--------------|
+| O1 | 拓撲由誰宣告？改參數的流程是什麼？ | 參數寫死在程式碼，改一次就 406（實測） | Policy 管理、IaC 匯入 definitions（7.2） |
+| O2 | 幾個團隊 / 環境共用這個 broker？ | 隔離、權限、資源互搶 | vhost、權限三元組、`--memory` 限制 |
+| O3 | 監控與告警接到哪裡？誰值班？ | 佇列堆積不告警等於沒監控 | Prometheus 必設告警（18.2） |
+| O4 | 要跨區域或災備嗎？ | 叢集不能跨 WAN | Federation / Shovel（13） |
+| O5 | 有 IoT 裝置或 AMQP 1.0 生態要接嗎？ | 協定決定 listener 與客戶端 | MQTT / AMQP 1.0 / Stream 協定（12.7） |
+| O6 | 部署在容器 / K8s / VM？ | OS 層限制在哪一層調不同（實測容器 fd 預設 1024） | 3.3 節的容器 vs 主機對照表 |
+
+### 14.2 架構決策紀錄（ADR）
+
+每條格式固定：**情境 → 選項 → 取捨（實測依據）→ 決定 → 後果**。這些是本教材所有範例背後的預設立場，你的系統若情境不同，應該改寫對應那一條，而不是無意識地沿用。
+
+**ADR-1 業務佇列預設使用 Quorum，而非 Classic**
+- 情境：訂單、付款等不可遺失的訊息要選佇列型別。
+- 選項：(a) classic + persistent；(b) quorum；(c) stream。
+- 取捨：classic 吞吐高 57%（21.5k vs 13.7k）但單點、無複製，4.x 已移除 mirror；quorum 三副本，leader 掛掉實測零遺失、自動選舉；stream 讀不刪，語意不同。
+- 決定：業務關鍵佇列一律 quorum（可用 `default_queue_type = quorum` 強制）；classic 只用於可丟或需要優先級的場景。
+- 後果：吞吐需求超過單佇列上限時要分片（ADR-6）；不能用 `x-max-priority`。
+
+**ADR-2 可靠性採 at-least-once：confirm + mandatory + 手動 ack + 消費端冪等**
+- 情境：要多可靠？exactly-once 做得到嗎？
+- 選項：(a) fire-and-forget；(b) at-least-once；(c) 追求 exactly-once（AMQP 交易）。
+- 取捨：AMQP tx 已淘汰且極慢；broker 端沒有跨生產者/消費者的 exactly-once；實測顯示 unroutable 訊息 confirm 仍 ack、nack requeue 會重投——重複與遺失都要在應用層處理。
+- 決定：三關全開（confirm、durable+persistent、手動 ack），`mandatory=True` 或 Alternate Exchange；消費端以 `message_id` 去重；DB 寫入與發訊息用 Outbox。
+- 後果：每個消費者都要有去重儲存；吞吐以非同步 confirm 與批次 ack 補回。
+
+**ADR-3 延遲與重試用 TTL + DLX 分層，不用延遲外掛，不用 `requeue=True` 迴圈**
+- 情境：下游失敗要 30 秒後重試，最多 3 次。
+- 選項：(a) `nack(requeue=True)`；(b) `x-delayed-message` 外掛；(c) TTL + DLX 多層 retry 佇列。
+- 取捨：(a) 立刻重投、在 broker 原地打轉，且實測 quorum `x-delivery-limit` 不計它；(b) 延遲訊息存單節點記憶體/Mnesia，量與 HA 有限制；(c) 純內建功能，實測 2 秒 TTL 準時轉發，但同佇列混放不同 TTL 會頭部阻塞（實測重現）。
+- 決定：`retry.30s` / `retry.2m` / `retry.10m` 各一個固定 TTL 佇列，以 `x-death.count` 判斷層級，超過進 parking-lot。
+- 後果：拓撲多幾個佇列；parking-lot 需要人工流程與告警。
+
+**ADR-4 連線策略：長連線、發佈與消費分離、channel 每執行緒一個**
+- 情境：應用如何管理 AMQP 連線。
+- 選項：(a) 每次請求開新連線；(b) 一條連線共用發/收；(c) 少數長連線，發/收分開。
+- 取捨：(a) 是最常見的效能事故（連線建立昂貴、churn 指標飆高）；(b) memory/disk alarm 只阻塞「發佈過的連線」，實測共用時消費被連坐、系統無法自救；(c) 沒有缺點，只是要池化。
+- 決定：(c)。並註冊 `connection.blocked` 回呼、啟用 confirm（否則實測被阻塞時 `basic_publish` 照樣返回）。
+- 後果：每個服務實例至少 2 條連線，fd 規劃要算進去（容器預設 1024 不夠）。
+
+**ADR-5 佇列屬性用 Policy 管理，程式碼只宣告最小參數**
+- 情境：TTL、DLX、長度上限這類參數放哪裡。
+- 選項：(a) `queue_declare(arguments=...)` 寫在程式碼；(b) 伺服器端 Policy。
+- 取捨：(a) 改參數就 406 且 channel 被關（實測），要刪佇列重建；(b) 動態生效、可依名稱 pattern 套用、可放進 IaC。
+- 決定：`x-queue-type` 等宣告期就固定的參數寫在程式碼，其餘用 Policy；definitions 定期 `export_definitions` 進版控。
+- 後果：Policy 是維運資產，需要變更流程；同名資源不同參數的衝突要在 CI 抓。
+
+**ADR-6 吞吐用 Consistent-Hash 分片，且分片 leader 必須分散到不同節點；嚴格順序用 SAC**
+- 情境：單佇列吞吐不夠，但同一訂單的事件要有序。
+- 選項：(a) 隨機分到多佇列；(b) consistent-hash 依業務鍵分片；(c) 單佇列 + SAC。
+- 取捨：(a) 打亂順序；(b) 實測 300 key 分布均勻、同 key 永遠同佇列；但**同節點**分 3 片實測吞吐反而從 13.7k 掉到 3.5k（共用 Raft WAL）；(c) 有序但吞吐是單佇列上限。
+- 決定：需要吞吐 → (b) + `rabbitmq-queues rebalance quorum` 讓 leader 跨節點；需要嚴格全域順序 → (c)，接受吞吐上限。
+- 後果：分片數決定後很難改（hash ring 重分配會打破順序），要一次規劃足夠。
+
+**ADR-7 高可用用 3（或 5）節點同機房叢集；跨區域用 Federation / Shovel，不拉跨 WAN 叢集**
+- 情境：要多少節點？跨資料中心怎麼做？
+- 選項：(a) 單節點 + 備份；(b) 2 或 4 節點；(c) 3 或 5 節點；(d) 跨區域一個大叢集。
+- 取捨：(a) 磁碟壞就丟；(b) 偶數節點容錯與少一台相同卻更易分裂無多數派；(c) 實測 3 節點停 leader 後自動選舉、零遺失；(d) Raft 與 Erlang distribution 對延遲敏感，跨 WAN 分區頻繁。
+- 決定：(c) + 跨區用 Federation（依訂閱同步，實測只拉需要的 key）或 Shovel（點對點，實測 on-confirm 零遺失）。
+- 後果：三台機器的成本；客戶端要列出所有節點並自動重連。
+
+**ADR-8 事件走 topic exchange、訂閱者擁有自己的 queue；命令走 direct**
+- 情境：拓撲由誰建、誰擁有。
+- 選項：(a) 生產者替所有消費者建 queue；(b) 生產者只擁有 exchange，訂閱者自建 queue 與 binding。
+- 取捨：(a) 加一個訂閱者就要改生產者（拓撲耦合，正是第 1 節要解的問題）；(b) 生產者對訂閱者零知識，topic 萬用字元讓訂閱者自己篩。
+- 決定：(b)；routing key 規約 `<domain>.<entity>.<action>[.<qualifier>]` 先行；命令因為有唯一處理者才用 direct。
+- 後果：沒有訂閱者時事件被靜默丟棄是**正常行為**（不要對事件用 mandatory）；需要稽核就掛 Alternate Exchange。
+
+**ADR-9 大 payload 用 Claim Check，訊息保持在數 KB**
+- 情境：要傳檔案、影像、大型報表。
+- 選項：(a) 直接放 body（上限 16 MB）；(b) 存物件儲存、訊息傳引用。
+- 取捨：實測 100 KB 訊息吞吐掉到 191 msg/s、confirm p95 11 秒，磁碟頻寬被吃滿，同時拖慢同 broker 上所有其他佇列。
+- 決定：(b)；訊息只帶 URL / key 與 checksum。
+- 後果：多一個儲存系統與生命週期管理（誰刪物件）。
+
+**ADR-10 無法路由的處理靠 mandatory / Alternate Exchange，不靠 confirm**
+- 情境：怎麼知道訊息真的進了佇列。
+- 選項：(a) 只看 publisher confirm；(b) `mandatory=True` + return 回呼；(c) exchange 設 alternate-exchange。
+- 取捨：實測 unroutable + non-mandatory 訊息被丟棄但 confirm **仍回 ack**——(a) 完全無法偵測；(b) 生產者立即知道；(c) 訊息被收容可稽核，生產者不需處理。
+- 決定：命令類訊息用 (b)；事件類用 (c)（因為沒訂閱者是合法狀態，見 ADR-8）。
+- 後果：生產者要實作 return 回呼；孤兒佇列要有人看。
+
+**ADR-11 背壓策略：關鍵佇列 `reject-publish`，狀態快照 `drop-head`，永遠設上限**
+- 情境：佇列堆積到多少要怎麼辦。
+- 選項：(a) 不設上限；(b) `x-overflow: drop-head`；(c) `x-overflow: reject-publish`。
+- 取捨：(a) 最壞的設計——無界緩衝只是把崩潰延後放大，最後撞 memory/disk alarm 全域阻塞；(b) 實測丟最舊留最新，適合只關心最新狀態；(c) 實測生產者收到 nack，壓力明確回到上游。
+- 決定：所有佇列設 `x-max-length`；不可丟的用 (c) 並讓上游回 429；快照類用 (b)。
+- 後果：上游要能處理 nack（退避、降級）；容量規劃要算堆積時間（15.6）。
+
+**ADR-12 中等規模事件流用 RabbitMQ Stream；超大規模或需流處理才引入 Kafka**
+- 情境：已經有 RabbitMQ，現在要事件溯源 / 多消費群 / 回放。
+- 選項：(a) 用 quorum 佇列硬做（每消費群一個 queue + fanout）；(b) RabbitMQ Stream；(c) 引入 Kafka。
+- 取捨：(a) 無法回放、每多一個消費群就多存一份；(b) 實測吞吐最高（41.6k）、支援 offset 回放與 filtering、共用既有叢集與監控，但分區（super stream）與生態不如 Kafka；(c) 生態最強，但多一套系統的運維成本（分區、rebalance、retention）。
+- 決定：先 (b)；當規模達百萬 msg/s、需要 Kafka Streams/Connect 生態、或多團隊已標準化在 Kafka 時才 (c)，並寫下「哪類訊息走哪裡」的準則（21.5）。
+- 後果：Stream 要設 retention 否則磁碟被吃滿；AMQP 存取 Stream 是相容模式，高吞吐要走 5552 專用客戶端。
+
+### 14.3 設計原則總表
+
+架構評審時逐條對照；每一條都附上違反時的實測後果，方便說服人。
+
+| # | 原則 | 違反時的實測後果 | 章節 |
+|---|------|----------------|------|
+| P1 | **佇列保持接近空的狀態**——佇列是緩衝不是儲存 | 堆積 → 記憶體換頁 → alarm 全域阻塞發佈；需要保留就用 Stream | 18.3、11 |
+| P2 | **每層都有明確背壓，壓力能一路傳回最上游** | 無 confirm 狂發：吞吐反而降到 9.9k、延遲 11.6 秒 | 11.1、16.2 |
+| P3 | **消費端冪等**——把 at-least-once 當作本質 | nack/斷線重投帶 `redelivered=True`，不去重就重複扣款 | 8.3 |
+| P4 | **三關全開才叫可靠**：confirm、durable+persistent、手動 ack | 任一關缺席端到端就不可靠；`auto_ack` 時消費者崩潰訊息即消失 | 8 |
+| P5 | **「confirm ack」≠「進了佇列」** | unroutable 訊息被丟但仍 ack | 6.7 |
+| P6 | **發佈與消費分離連線；連線長期共用** | alarm 時消費被連坐、無法自救；每請求開連線 = churn 事故 | 11.2、ADR-4 |
+| P7 | **重試要退避、要有上限、要有出口（parking-lot）** | `requeue=True` 原地打轉且不計 delivery-limit；同佇列混 TTL 頭部阻塞 | 9、ADR-3 |
+| P8 | **事件由訂閱者擁有 queue；生產者只擁有 exchange** | 生產者替人建 queue → 加訂閱者要改生產者 | ADR-8 |
+| P9 | **順序只在單一佇列 + 單一活躍消費者內成立** | 多消費者、多佇列、重投都會亂序；需要順序就分片保鍵或 SAC | 12.3、ADR-6 |
+| P10 | **分片要跨節點** | 同節點分 3 片吞吐從 13.7k 掉到 3.5k | 16.2 |
+| P11 | **參數用 Policy、拓撲進版控** | 改 arguments 就 406；容器沒固定 hostname 資料「消失」 | 7.2、3.1 |
+| P12 | **所有佇列設上限、所有 Stream 設 retention** | 無界緩衝撞 alarm；Stream 吃滿磁碟 | ADR-11、10.2 |
+| P13 | **訊息小、引用大** | 100 KB 訊息 191 msg/s，拖慢整個 broker | ADR-9 |
+| P14 | **奇數節點、同機房叢集、跨區用 Federation/Shovel** | 4 節點易 2:2 分裂；跨 WAN 叢集分區頻繁 | 13、ADR-7 |
+| P15 | **OS 層限制在正確的層調**：fd/net 在容器、swap/THP 在主機 | 容器 fd 預設 1024 → 連線被拒；`--sysctl vm.swappiness` 直接被拒 | 3.3 |
+| P16 | **先問需求再畫拓撲；決策寫成 ADR** | 拓撲失控、「什麼都能放」的垃圾場 | 14.1、14.2 |
+
+---
+
+## 15. 設計方法：從需求到拓撲
+
+### 15.1 六步設計流程
 
 ```mermaid
 flowchart LR
@@ -997,7 +1154,7 @@ flowchart LR
     E --> F["6. 容量與保護<br/>分片 / 上限 / 背壓 / 監控"]
 ```
 
-### 14.2 Step 1：事件 vs 命令
+### 15.2 Step 1：事件 vs 命令
 
 | | 事件（Event） | 命令（Command） |
 |--|--------------|----------------|
@@ -1009,7 +1166,7 @@ flowchart LR
 
 混用是拓撲失控的主因。經驗法則：**服務對外只發事件；服務內部的工作分派才用命令**。
 
-### 14.3 Step 2–3：投遞保證 → 佇列類型
+### 15.3 Step 2–3：投遞保證 → 佇列類型
 
 | 需求 | 佇列 | 生產者 | 消費者 |
 |------|------|--------|--------|
@@ -1018,7 +1175,7 @@ flowchart LR
 | 至少一次 + 嚴格順序 | quorum + SAC，或 consistent-hash 分片 | 同上 | 同上，prefetch 小 |
 | 需回放 / 多消費群 | **stream** | confirm | offset 管理 |
 
-### 14.4 Step 4：Routing Key 規約與訊息信封
+### 15.4 Step 4：Routing Key 規約與訊息信封
 
 **Routing key 規約先行，topic 訂閱才有威力**：`<domain>.<entity>.<action>[.<qualifier>]`
 
@@ -1038,7 +1195,7 @@ order.order.created.tw       payment.invoice.captured       inventory.stock.rese
 | `traceparent` | header | W3C Trace Context，接 OpenTelemetry |
 | `schema_version` | header | 契約版本（只增不減的相容策略） |
 
-### 14.5 Step 5：失敗路徑設計
+### 15.5 Step 5：失敗路徑設計
 
 ```mermaid
 flowchart TD
@@ -1056,7 +1213,7 @@ flowchart TD
 - **三層退避**：`retry.30s`、`retry.2m`、`retry.10m` 各自固定 TTL（避免 9.3 節的頭部阻塞）
 - **Parking lot** 佇列人工處理，並對其深度設告警
 
-### 14.6 Step 6：容量規劃速算
+### 15.6 Step 6：容量規劃速算
 
 ```
 輸入:峰值 P msg/s、平均訊息 S bytes、可接受堆積時間 T 秒、quorum 3 副本
@@ -1067,13 +1224,13 @@ flowchart TD
 連線數       :每服務實例 2 條(發/收分離)× 實例數,對照 fd 上限
 ```
 
-再用 PerfTest（第 15 節）以真實訊息大小驗證，保留 ≥ 50% 餘裕給尖峰與故障重投風暴。
+再用 PerfTest（第 16 節）以真實訊息大小驗證，保留 ≥ 50% 餘裕給尖峰與故障重投風暴。
 
-### 14.7 跨服務交易：Transactional Outbox
+### 15.7 跨服務交易：Transactional Outbox
 
 「寫 DB 成功但發訊息失敗」（或反過來）是分散式系統的經典漏洞。解法：**同一個 DB 交易內把事件寫入 outbox 表**，由獨立 relay 讀 outbox 發到 RabbitMQ（confirm 後標記已發）。消費端冪等去重補上 at-least-once 的缺口。Saga（多步驟 + 補償事件）建立在此之上。
 
-### 14.8 多租戶與安全
+### 15.8 多租戶與安全
 
 - **vhost 隔離**：每個團隊/環境一個 vhost，權限三元組 `configure / write / read` 以正則限制資源名稱：
   ```bash
@@ -1086,9 +1243,9 @@ flowchart TD
 
 ---
 
-## 15. 效能優化（含 PerfTest 實測基準）
+## 16. 效能優化（含 PerfTest 實測基準）
 
-### 15.1 實測基準（單節點、本機 Docker、16 核、1 KB 訊息、persistent）
+### 16.1 實測基準（單節點、本機 Docker、16 核、1 KB 訊息、persistent）
 
 工具：官方 `pivotalrabbitmq/perf-test`，所有數字為 10–20 秒平均。**注意**：單節點、客戶端與 broker 同機、WSL2 虛擬磁碟、且主機同時跑著 20 多個其他容器（Kafka、Elasticsearch 等）——數字只用於**相對比較**，不代表正式環境絕對值：
 
@@ -1110,7 +1267,7 @@ docker run --rm --network host pivotalrabbitmq/perf-test:latest \
   --queue perf.qq --quorum-queue
 ```
 
-### 15.2 從數據讀出的優化原則
+### 16.2 從數據讀出的優化原則
 
 1. **Confirm 不是「慢」，而是背壓**：有 confirm 上限（100 in-flight）時吞吐 21k、延遲 2 ms；拿掉 confirm 狂發反而只剩 9.9k、延遲 11 秒——broker 靠 credit flow 自保，訊息在佇列裡排隊。**用非同步 confirm + 適當的 in-flight 上限**（Java: `ConfirmCallback`；pika: `SelectConnection`），而不是同步等每一則。
 2. **Quorum 約為 Classic 的 60–65% 吞吐**，換來多副本安全。業務關鍵佇列仍應選 quorum，用**分片**補吞吐。
@@ -1121,7 +1278,7 @@ docker run --rm --network host pivotalrabbitmq/perf-test:latest \
 7. **連線池化**：每次請求開新 connection 是最常見的效能事故。Connection 長期共用、channel 每執行緒一個、發/收分離。
 8. **批次 ack**：`basic_ack(multiple=True)` 每 N 則一次，減少 ack 往返。
 
-### 15.3 Broker 與 OS 層調校
+### 16.3 Broker 與 OS 層調校
 
 | 層級 | 參數 | 說明 |
 |------|------|------|
@@ -1134,7 +1291,7 @@ docker run --rm --network host pivotalrabbitmq/perf-test:latest \
 | 磁碟 | SSD/NVMe、獨立掛載 | quorum/stream 都是順序寫，但 fsync 延遲決定 confirm 延遲 |
 | 網路 | 客戶端連到 queue leader 所在節點 | 叢集內跨節點轉發多一跳 |
 
-### 15.4 效能排查清單
+### 16.4 效能排查清單
 
 ```
 吞吐上不去?
@@ -1152,9 +1309,9 @@ docker run --rm --network host pivotalrabbitmq/perf-test:latest \
 
 ---
 
-## 16. 故障排除手冊
+## 17. 故障排除手冊
 
-### 16.1 第一分鐘：健康檢查（實測輸出）
+### 17.1 第一分鐘：健康檢查（實測輸出）
 
 ```bash
 docker exec rabbitmq rabbitmq-diagnostics -q check_running
@@ -1171,7 +1328,7 @@ docker exec rabbitmq rabbitmq-diagnostics -q alarms
 
 四個都綠就不是 broker 掛了；接著看下面的症狀表。
 
-### 16.2 症狀 → 原因 → 處置
+### 17.2 症狀 → 原因 → 處置
 
 | 症狀 | 先看 | 常見原因 | 處置 |
 |------|------|---------|------|
@@ -1197,7 +1354,7 @@ docker exec rabbitmq rabbitmq-diagnostics -q alarms
 | 容器重建後資料不見 | 3.1 節 | hostname 變了 → 節點名不同 | 固定 `--hostname` + volume |
 | 磁碟被 Stream 吃滿 | `x-max-age` / `x-max-length-bytes` | 沒設 retention | 設 retention；Stream 預設**不會**自動清 |
 
-### 16.3 常用診斷指令（實測可用）
+### 17.3 常用診斷指令（實測可用）
 
 ```bash
 R="docker exec rabbitmq"
@@ -1221,7 +1378,7 @@ $R rabbitmq-top                                # 需 rabbitmq_top 外掛,看最�
 docker logs --tail 100 -f rabbitmq
 ```
 
-### 16.4 緊急處置指令
+### 17.4 緊急處置指令
 
 ```bash
 $R rabbitmqctl purge_queue <queue>                         # 清空佇列(不可逆)
@@ -1237,7 +1394,7 @@ $R rabbitmq-upgrade drain                                  # 維護前把 quorum
 
 > **備份策略**：definitions（拓撲、使用者、policy）用 `export_definitions` 定期匯出並進版控；**訊息內容**不備份——佇列應該接近空的，需要保留的資料用 Stream 或落到資料庫。
 
-### 16.5 Management API 常用查詢
+### 17.5 Management API 常用查詢
 
 ```bash
 A="-u admin:admin123 localhost:15672/api"
@@ -1251,9 +1408,9 @@ curl -s $A/health/checks/alarms
 
 ---
 
-## 17. 監控與維運
+## 18. 監控與維運
 
-### 17.1 三個必知的觀察窗口（皆已實測）
+### 18.1 三個必知的觀察窗口（皆已實測）
 
 | 窗口 | 位置 | 用途 |
 |------|------|------|
@@ -1261,7 +1418,7 @@ curl -s $A/health/checks/alarms
 | REST API | `curl -u admin:admin123 localhost:15672/api/queues` | 自動化查詢 |
 | Prometheus | http://localhost:15692/metrics | 接 Grafana 畫監控面板（官方 dashboards：RabbitMQ-Overview、Raft、Erlang-Distribution） |
 
-### 17.2 必設告警
+### 18.2 必設告警
 
 | 指標（Prometheus 名稱） | 閾值 | 意義 |
 |------|------|------|
@@ -1276,7 +1433,7 @@ curl -s $A/health/checks/alarms
 | `rabbitmq_queue_consumers` | = 0（業務佇列） | 消費者全掛 |
 | parking-lot / DLX 佇列深度 | > 0 | 有訊息需要人工處理 |
 
-### 17.3 佇列堆積時的排查順序
+### 18.3 佇列堆積時的排查順序
 
 消費者還活著？→ prefetch 是不是太小？→ 消費端下游（DB/API）變慢？→ 單佇列瓶頸？→ broker 磁碟 IO 瓶頸？
 
@@ -1284,7 +1441,7 @@ curl -s $A/health/checks/alarms
 
 ---
 
-## 18. 常見陷阱總整理
+## 19. 常見陷阱總整理
 
 每一條都在本次驗證中實際重現過：
 
@@ -1313,9 +1470,9 @@ curl -s $A/health/checks/alarms
 
 ---
 
-## 19. 完整驗證紀錄
+## 20. 完整驗證紀錄
 
-### 19.1 功能驗證（[`verify_rabbitmq.py`](./scripts/verify_rabbitmq.py)，22/22）
+### 20.1 功能驗證（[`verify_rabbitmq.py`](./scripts/verify_rabbitmq.py)，22/22）
 
 <details>
 <summary>點開看完整清單</summary>
@@ -1347,7 +1504,7 @@ curl -s $A/health/checks/alarms
 
 </details>
 
-### 19.2 訊息模式驗證（[`verify_patterns.py`](./scripts/verify_patterns.py)，18/18）
+### 20.2 訊息模式驗證（[`verify_patterns.py`](./scripts/verify_patterns.py)，18/18）
 
 <details>
 <summary>點開看完整清單</summary>
@@ -1375,13 +1532,13 @@ curl -s $A/health/checks/alarms
 
 </details>
 
-### 19.3 叢集、效能與維運加測
+### 20.3 叢集、效能與維運加測
 
 | 項目 | 結果 |
 |------|------|
 | 三節點叢集組建（Docker network + 共享 cookie） | ✅ |
 | Quorum 佇列 3 副本、leader 節點 stop 後自動選新 leader、訊息零遺失、舊 leader 歸隊 | ✅（[`cluster_demo.sh`](./scripts/cluster_demo.sh)） |
-| PerfTest：classic / quorum / stream / 無 confirm / 分片 / 大訊息 | ✅（第 15 節） |
+| PerfTest：classic / quorum / stream / 無 confirm / 分片 / 大訊息 | ✅（第 16 節） |
 | MQTT → AMQP、AMQP → MQTT 雙向 | ✅ |
 | Disk alarm 觸發、`connection.blocked` reason=`low on disk`、解除 | ✅ |
 | Memory alarm 阻塞與恢復 | ✅ |
@@ -1404,11 +1561,11 @@ PY=$(pwd)/venv/bin/python bash scripts/cluster_demo.sh   # 三節點叢集;清�
 
 # Part IV：選型
 
-## 20. RabbitMQ 與 Kafka 的差異
+## 21. RabbitMQ 與 Kafka 的差異
 
 兩者都叫「訊息系統」，但**設計哲學相反**：RabbitMQ 是**聰明的 broker + 簡單的消費者**（broker 負責路由、追蹤每則訊息的狀態）；Kafka 是**簡單的 broker + 聰明的消費者**（broker 只管 append log，消費進度由消費者自己記 offset）。
 
-### 20.1 概念對照
+### 21.1 概念對照
 
 | 概念 | RabbitMQ | Kafka |
 |------|----------|-------|
@@ -1432,7 +1589,7 @@ PY=$(pwd)/venv/bin/python bash scripts/cluster_demo.sh   # 三節點叢集;清�
 | 事務 | 無（tx 已淘汰；靠 confirm + outbox） | 有（exactly-once 於 Kafka 內部 read-process-write） |
 | 運維複雜度 | 中：Erlang 叢集、alarm、佇列型別選擇 | 高：分區規劃、rebalance、retention、磁碟容量 |
 
-### 20.2 資料模型示意
+### 21.2 資料模型示意
 
 ```mermaid
 flowchart LR
@@ -1451,7 +1608,7 @@ flowchart LR
     end
 ```
 
-### 20.3 什麼時候選誰
+### 21.3 什麼時候選誰
 
 | 需求 | 選擇 | 原因 |
 |------|------|------|
@@ -1465,17 +1622,17 @@ flowchart LR
 | 嚴格分區內順序 + 高吞吐 | **Kafka**；RabbitMQ 可用 consistent-hash + SAC 近似 | Kafka 的分區模型是為此設計 |
 | 團隊小、想收斂技術棧、量不大 | **RabbitMQ**（queue + stream 各取所需） | 一套系統覆蓋兩種語意，運維較輕 |
 
-### 20.4 RabbitMQ Stream vs Kafka
+### 21.4 RabbitMQ Stream vs Kafka
 
 RabbitMQ 4.x 的 Stream 借用了 Kafka 的 log 模型（append-only、offset、retention、多消費群、filtering、super stream 分區），**在中等規模下可取代 Kafka 的事件骨幹角色**，好處是與既有 RabbitMQ 佇列共用一套叢集、安全與監控。差異：Kafka 的分區、副本、消費者 rebalance、Connect/Streams 生態更成熟，超大規模與流處理仍以 Kafka 為主。
 
-### 20.5 常見的終局：兩者並存
+### 21.5 常見的終局：兩者並存
 
 許多企業最終是 **RabbitMQ 做服務間命令/任務（需要逐筆語意、低延遲），Kafka 做事件骨幹（需要回放、大流量、流處理）**。關鍵不是選哪個，而是**寫下明確的使用準則**（哪類訊息走哪裡），否則「什麼都能放」會讓兩邊都變成垃圾場。
 
 ---
 
-## 21. 下一步學習
+## 22. 下一步學習
 
 進階主題請閱讀 [`rabbitmq-poc.md`](./rabbitmq-poc.md)：
 
