@@ -216,62 +216,93 @@ docker exec rabbitmq rabbitmq-plugins enable \
 
 ### 3.3 Linux 作業系統層設定（正式環境）
 
-官方映像已處理容器內設定，但**主機 / VM 層**需要你自己做：
+RabbitMQ 是一個 Erlang VM process：**每條 TCP 連線是一個 fd、每個佇列的儲存檔是一群 fd、所有佇列狀態住在記憶體、所有持久化靠 fsync**。所以 OS 層有五個東西會直接決定它的上限與穩定度。下表每一列都包含「參數是什麼」「為何 RabbitMQ 在意」「實測值」：
+
+| 參數 | 意義 | RabbitMQ 為何在意 | 本機實測 |
+|------|------|-----------------|---------|
+| `ulimit -n`（`nofile`） | 一個 process 可同時打開的檔案描述子數（socket 也算） | 每條客戶端連線 1 個 fd + 每個 classic 佇列的 index/segment 檔 + quorum WAL/segment；用完後**新連線直接被拒**、佇列寫檔失敗 | **容器預設 soft limit 1024**（hard 1048576）；RabbitMQ API 回報 `fd_total = 1024`——正式環境完全不夠 |
+| `vm.swappiness` | 0–100，核心多積極把匿名記憶體換到 swap；越低越不換 | Erlang VM 的 heap 一被 swap 出去，GC 與訊息投遞會停頓數秒到數十秒，heartbeat 逾時、Raft 選舉、客戶端斷線接踵而來 | 主機 = 1（已調低）；但主機 swap 4 GB **用了 4095 MB**：記憶體不足時 swappiness 再低也擋不住 |
+| Transparent Huge Pages（THP） | 核心自動把 4 KB 頁合併成 2 MB 大頁 | 合併/拆分（khugepaged、compaction）會造成不可預期的延遲抖動；Erlang 記憶體配置器對此特別敏感，官方建議關閉 | 主機 = `[never]`（已關閉） |
+| `net.core.somaxconn` | listen socket 的 accept backlog 上限（三方交握完成、等待 `accept()` 的連線數） | 大量客戶端同時重連（部署、網路閃斷後）時，backlog 溢出 → 連線被 SYN 丟棄、客戶端看到逾時 | 容器 netns = 4096（Docker 預設）；主機 = 32768 |
+| `net.ipv4.ip_local_port_range` | 本機主動連出時可用的 ephemeral port 範圍 | 影響的是 **broker 主動連出**的場景：Shovel/Federation 連上游、叢集節點互連；一般 broker 只 accept，需求不高 | 容器 = 32768–60999（約 28k 個） |
+| `net.ipv4.tcp_fin_timeout` | FIN_WAIT_2 狀態保留秒數 | 客戶端連線 churn 很高時，大量 TIME_WAIT/FIN_WAIT 佔住 port；治本是修客戶端別狂開連線 | 60 |
+| 記憶體上限（cgroup `memory.max`） | 容器可用的記憶體天花板 | RabbitMQ 4.x **會讀 cgroup 限制**來算 60% 水位；不設限就用主機總量，多個容器共存時會互相擠壓 | 目前容器 = `max`（無限制）→ 水位以主機記憶體計算，實測 9.22 GB |
+| 磁碟 | 資料目錄所在的儲存裝置 | quorum/stream 是順序寫但每批 confirm 都要 fsync，**fsync 延遲 = confirm 延遲**；classic 隨機讀多 | WSL2 虛擬磁碟（第 15 節數字偏低的原因之一） |
+
+**哪些能在容器層調、哪些只能在主機調？** 這是容器版最常被搞錯的地方——Linux namespace 決定了答案：
+
+| 參數 | 可否由容器設定 | 方法 |
+|------|:---:|------|
+| `nofile` | ✅ | `docker run --ulimit nofile=65536:65536`（實測容器內 `ulimit -n` = 65536） |
+| `net.core.somaxconn`、`net.ipv4.*` | ✅（network namespace 內） | `docker run --sysctl net.core.somaxconn=8192 --sysctl net.ipv4.ip_local_port_range="10000 65000"`（實測生效） |
+| 記憶體上限 | ✅ | `docker run --memory 4g`（實測 `memory.max` = 4294967296） |
+| `vm.swappiness` | ❌ **非 namespaced，主機層** | 實測 `--sysctl vm.swappiness=1` 被拒：`sysctl 'vm.swappiness=1' is not allowed`；只能在主機 `sysctl -w` |
+| THP | ❌ 主機層 | 主機 `echo never > /sys/kernel/mm/transparent_hugepage/enabled`，容器只能讀不能改 |
+| swap 有無 | ❌ 主機層 | 主機 `swapoff -a`；或至少 `--memory-swap` 設成與 `--memory` 相同（等於禁止容器用 swap） |
+
+**主機層（VM / 實體機）設定：**
 
 ```bash
-# 1. file descriptor:每條連線、每個佇列的檔案都吃 fd。預設 1024 遠遠不夠。
-#    容器:docker run --ulimit nofile=65536:65536 ...
-#    systemd:LimitNOFILE=65536
-ulimit -n            # 實測容器內預設已由映像調高
+# /etc/sysctl.d/99-rabbitmq.conf
+vm.swappiness = 1
+net.core.somaxconn = 4096
+net.ipv4.ip_local_port_range = 10000 65000
+net.ipv4.tcp_fin_timeout = 15
+# 套用
+sysctl --system
 
-# 2. 記憶體:關 swap 或 swappiness 調低,Erlang VM 被 swap 出去等於整個 broker 停擺
-sysctl -w vm.swappiness=1
-
-# 3. 網路:高連線數時放大 backlog 與 port range
-sysctl -w net.core.somaxconn=4096
-sysctl -w net.ipv4.ip_local_port_range="10000 65000"
-sysctl -w net.ipv4.tcp_fin_timeout=15
-
-# 4. 透明大頁(THP)關閉,避免 Erlang 記憶體配置器延遲抖動
+# THP 關閉(重開機會還原,需寫進 systemd unit 或 grub 參數 transparent_hugepage=never)
 echo never > /sys/kernel/mm/transparent_hugepage/enabled
 
-# 5. 磁碟:SSD/NVMe,資料目錄獨立掛載(/var/lib/rabbitmq),disk_free_limit 要留給它足夠空間
+# 不用容器時,fd 上限寫在 systemd unit
+# /etc/systemd/system/rabbitmq-server.service.d/limits.conf
+# [Service]
+# LimitNOFILE=65536
 ```
 
-**容器化正式環境的最低要求：**
+**容器版完整啟動範例（正式環境起手式）：**
 
-| 項目 | 建議 |
-|------|------|
-| 資料持久化 | `-v rabbitmq-data:/var/lib/rabbitmq`，且固定 `--hostname` |
-| 記憶體限制 | 設 `--memory`；RabbitMQ 4.x 會讀 cgroup 限制來計算 60% 水位（實測：主機 16.5 GB 時水位為 9.90 GB） |
-| 設定檔 | 掛載 `/etc/rabbitmq/rabbitmq.conf` 與 `enabled_plugins`，而非用環境變數 |
-| Erlang cookie | 叢集節點共用；掛載 `/var/lib/rabbitmq/.erlang.cookie` 或 `RABBITMQ_ERLANG_COOKIE` |
-| 健康檢查 | `rabbitmq-diagnostics -q check_running && rabbitmq-diagnostics -q check_local_alarms` |
-| Kubernetes | 用官方 **Cluster Operator**（StatefulSet + PVC + 自動 peer discovery），不要手刻 |
+```bash
+docker run -d --name rabbitmq --hostname rabbitmq \
+  --ulimit nofile=65536:65536 \
+  --sysctl net.core.somaxconn=4096 \
+  --sysctl net.ipv4.ip_local_port_range="10000 65000" \
+  --memory 4g --memory-swap 4g \
+  --cpus 4 \
+  -v rabbitmq-data:/var/lib/rabbitmq \
+  -v ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro \
+  -p 5672:5672 -p 15672:15672 -p 15692:15692 \
+  rabbitmq:4-management
 
-**建議的 `rabbitmq.conf`（正式環境起手式）：**
-
-```ini
-# 資源警戒(第 11 節)
-vm_memory_high_watermark.relative = 0.6
-disk_free_limit.absolute = 10GB          # 預設 50MB 太小(實測預設值 50000000 bytes)
-
-# 連線保護
-channel_max = 128                        # 實測預設 2047,防止單一連線開爆 channel
-heartbeat = 60                           # 實測預設 60 秒
-max_message_size = 16777216              # 實測預設 16MB;訊息應遠小於此(見第 15 節)
-consumer_timeout = 1800000               # 實測預設 30 分鐘:拿了訊息不 ack 超過此時間 → channel 被關
-
-# 4.x 預設:transient 佇列已棄用,顯式標記
-deprecated_features.permit.transient_nonexcl_queues = false
-
-# 佇列型別預設(讓沒指定 x-queue-type 的宣告變成 quorum)
-default_queue_type = quorum
-
-# 日誌
-log.console = true
-log.console.level = info
+# 驗證(每一項都能用這三個指令確認)
+docker exec rabbitmq sh -c 'ulimit -n; cat /proc/sys/net/core/somaxconn; cat /sys/fs/cgroup/memory.max'
+curl -s -u admin:admin123 localhost:15672/api/nodes | jq '.[0] | {fd_total, mem_limit}'
 ```
+
+`docker-compose.yml` 對應寫法：
+
+```yaml
+services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    hostname: rabbitmq
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    sysctls:
+      net.core.somaxconn: 4096
+      net.ipv4.ip_local_port_range: "10000 65000"
+    deploy:
+      resources:
+        limits: { memory: 4g, cpus: "4" }
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+      - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    ports: ["5672:5672", "15672:15672", "15692:15692"]
+```
+
+Kubernetes（Cluster Operator）：`nofile` 由容器 runtime 預設（containerd 通常已是 1048576）；`net.*` sysctl 用 Pod `securityContext.sysctls`（somaxconn 需叢集允許 unsafe sysctl）；swap/THP 在節點層用 DaemonSet 或節點映像處理；記憶體用 `resources.limits.memory`，Operator 會據此設定 RabbitMQ 水位。
+
+> **調完之後看什麼**：`fd_used / fd_total` > 80% 告警（第 17 節）；`memory_breakdown` 看 `allocated_unused`、`binary` 是否異常膨脹；Grafana 的 Erlang-Distribution dashboard 看 GC 停頓。
 
 ### 3.4 Python 客戶端安裝
 
@@ -1099,7 +1130,7 @@ docker run --rm --network host pivotalrabbitmq/perf-test:latest \
 | rabbitmq.conf | `raft.wal_max_size_bytes = 64000000` | quorum WAL 大小，SSD 上可放大 |
 | rabbitmq.conf | `channel_max = 128` | 防單一連線開爆 channel（預設 2047） |
 | Erlang | `+S` schedulers（預設 = CPU 核數，實測 16:16） | 容器限 CPU 時要對齊 |
-| OS | `ulimit -n 65536`、`vm.swappiness=1`、THP off | 第 3.3 節 |
+| OS | `--ulimit nofile=65536`（容器預設僅 1024！）、`vm.swappiness=1`、THP off | 第 3.3 節 |
 | 磁碟 | SSD/NVMe、獨立掛載 | quorum/stream 都是順序寫，但 fsync 延遲決定 confirm 延遲 |
 | 網路 | 客戶端連到 queue leader 所在節點 | 叢集內跨節點轉發多一跳 |
 
